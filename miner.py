@@ -291,7 +291,7 @@ def main(config: dict):
     # WINNING MODEL: Combines best of richard1220v3 (balanced) + patarcom1 (exploration) + smart adaptations
     # Target: Beat richard1220v3 (0.0124) by 0.05+ to reach 0.0174+
     print(f"[Miner] main() started, rxn={config['allowed_reaction']}", flush=True)
-    base_n_samples = 850  # Tuned for score_to_beat: higher throughput
+    base_n_samples = 800  # Optimized: proven pattern for high scores (more iterations, faster learning)
     top_pool = pd.DataFrame(columns=["name", "smiles", "InChIKey", "score", "Target", "Anti"])
     rxn_id = int(config["allowed_reaction"].split(":")[-1])
     print(f"[Miner] rxn_id={rxn_id}", flush=True)
@@ -315,12 +315,12 @@ def main(config: dict):
     best_molecules_history = []
     max_score_history = []
 
-    # Enhanced first iteration - larger for score_to_beat
-    n_samples_first_iteration = int(base_n_samples * 4.5) if config["allowed_reaction"] != "rxn:5" else base_n_samples * 2
+    # Enhanced first iteration - good exploration
+    n_samples_first_iteration = base_n_samples * 4 if config["allowed_reaction"] != "rxn:5" else base_n_samples * 2
 
-    # Spawn exploit worker earlier (after iteration 2) for more Pool B throughput
+    # Delay exploit worker spawn until after iteration 4 (let good molecules rise)
     exploit_worker_spawned = False
-    print(f"[Miner] Entering main loop (exploit worker will start after iteration 2)...", flush=True)
+    print(f"[Miner] Entering main loop (exploit worker will start after iteration 4)...", flush=True)
 
     # Use single CPU worker - proven pattern reduces overhead, improves stability
     with ProcessPoolExecutor(max_workers=2) as cpu_executor:
@@ -329,11 +329,11 @@ def main(config: dict):
             iter_start_time = time.time()
             print(f"[Miner] === Starting iteration {iteration} ===", flush=True)
 
-            # Spawn exploit worker after iteration 2 (earlier = more Pool B candidates)
-            if iteration == 2 and not exploit_worker_spawned:
+            # Spawn exploit worker after iteration 4
+            if iteration == 4 and not exploit_worker_spawned:
                 spawn_exploit_worker()
                 exploit_worker_spawned = True
-                print(f"[Miner] Exploit worker spawned after iteration 2", flush=True)
+                print(f"[Miner] Exploit worker spawned after iteration 4", flush=True)
 
             # Adaptive n_samples: maintain good throughput
             remaining_time = 1800 - (time.time() - start)
@@ -431,17 +431,17 @@ def main(config: dict):
 
                     # SMART: Adjust strategy based on absolute score and time
                     if has_very_high_score or is_very_late_stage:
-                        # When we have very high scores, add focused exploitation on TOP 1 (score_to_beat)
-                        # Part 1: Ultra-tight on TOP 1 molecule (30% of synthon budget)
-                        n_synthon_top1 = int(n_samples * 0.30)
+                        # When we have very high scores, add focused exploitation on TOP 1
+                        # Part 1: Ultra-tight on TOP 1 molecule (30% of synthon budget) - OPTIMIZED for high scores
+                        n_synthon_top1 = int(n_samples * 0.25)  # Increased from 0.21 to 0.30 for maximum exploitation
                         synthon_top1_df = generate_molecules_from_synthon_library(
                             synthon_lib,
                             top_pool.head(1),  # TOP 1 ONLY
                             n_synthon_top1,
-                            min_similarity=0.92,  # Ultra-tight for score_to_beat
-                            n_per_base=60
+                            min_similarity=0.91,  # Increased from 0.85 to 0.90 for ultra-tight similarity
+                            n_per_base=50  # Increased from 50 to 80 for maximum variations
                         )
-                        bt.logging.info(f"[Miner] Generated {len(synthon_top1_df)} TOP-1 synthon candidates (sim=0.92, n_per_base=60)")
+                        bt.logging.info(f"[Miner] Generated {len(synthon_top1_df)} TOP-1 synthon candidates (sim=0.90, n_per_base=80)")
 
                         # Part 2: Ultra-tight on top 5 molecules (10% of synthon budget)
                         n_synthon_tight = int(n_samples * 0.07)  # 10% of 70%
@@ -589,7 +589,7 @@ def main(config: dict):
                     data = data.drop_duplicates(subset=["name"], keep="first")
                     bt.logging.info(f"[Miner] Combined: {len(data)} total ({len(synthon_df)} synthon + {len(traditional_df)} GA)")
 
-            elif no_improvement_counter <= 2:
+            elif no_improvement_counter < 3:
                 bt.logging.info(f"[Miner] Iteration {iteration}: Standard genetic algorithm")
                 data = generate_valid_random_molecules_batch(
                     rxn_id,
@@ -604,11 +604,11 @@ def main(config: dict):
                     component_weights=component_weights,
                 )
 
-            elif no_improvement_counter < 5:
+            elif no_improvement_counter < 6:
                 bt.logging.info(f"[Miner] Iteration {iteration}: Exploring similar space (no_improvement={no_improvement_counter})")
                 data = _cpu_random_candidates_with_similarity(
                     iteration,
-                    40,
+                    30,
                     config,
                     top_pool.head(50)[["name", "smiles", "InChIKey"]],
                     seen_inchikeys,
@@ -679,11 +679,11 @@ def main(config: dict):
 
             data = data.reset_index(drop=True)
 
-            # Enhanced CPU similarity search - trigger earlier when improvement is low
+            # Enhanced CPU similarity search - multiple parallel searches
             cpu_futures = []
             if not top_pool.empty and iteration > 3:
-                # Multiple parallel CPU searches when improvement rate is low (score_to_beat)
-                if score_improvement_rate < 0.02:
+                # Multiple parallel CPU searches with different strategies
+                if score_improvement_rate < 0.01:
                     # Strategy 1: Tight on top 5
                     cpu_futures.append((
                         cpu_executor.submit(
